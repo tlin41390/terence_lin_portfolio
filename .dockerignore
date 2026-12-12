@@ -1,0 +1,16 @@
+node_modules
+.next
+.git
+.github
+out
+.static-stash
+.env
+.env.local
+.env*.local
+data/submissions.json
+data/guestbook.json
+node_modules/.prisma
+npm-debug.log*
+*.pem
+Dockerfile
+docker-compose.yml

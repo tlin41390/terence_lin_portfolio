@@ -1,9 +1,7 @@
 import { NextResponse } from "next/server";
 import { timingSafeEqual } from "crypto";
-import {
-  readSubmissions,
-  writeSubmissions,
-} from "@/lib/submissions";
+import { prisma } from "@/lib/prisma";
+import type { Submission } from "@/lib/submissions";
 
 function unauthorized(reason: string) {
   return NextResponse.json({ ok: false, error: reason }, { status: 401 });
@@ -20,6 +18,20 @@ function isAdmin(req: Request): boolean {
   return timingSafeEqual(a, b);
 }
 
+function toWire(
+  s: { id: string; subject: string; message: string; read: boolean; submittedAt: Date; visitor: { name: string; email: string | null } }
+): Submission {
+  return {
+    id: s.id,
+    name: s.visitor.name,
+    email: s.visitor.email ?? "",
+    subject: s.subject,
+    message: s.message,
+    read: s.read,
+    submittedAt: s.submittedAt.toISOString(),
+  };
+}
+
 export async function handleMailGet(req: Request) {
   if (!isAdmin(req)) {
     return unauthorized(
@@ -29,11 +41,14 @@ export async function handleMailGet(req: Request) {
     );
   }
   try {
-    const submissions = await readSubmissions();
-    const sorted = [...submissions].sort(
-      (a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt)
-    );
-    return NextResponse.json({ ok: true, messages: sorted });
+    const submissions = await prisma.contactSubmission.findMany({
+      orderBy: { submittedAt: "desc" },
+      include: { visitor: true },
+    });
+    return NextResponse.json({
+      ok: true,
+      messages: submissions.map(toWire),
+    });
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not load the inbox" },
@@ -75,17 +90,21 @@ export async function handleMailPatch(req: Request) {
   }
 
   try {
-    const submissions = await readSubmissions();
-    const idx = submissions.findIndex((s) => s.id === id);
-    if (idx === -1) {
+    const existing = await prisma.contactSubmission.findUnique({
+      where: { id },
+    });
+    if (!existing) {
       return NextResponse.json(
         { ok: false, error: `no message with id '${id}'` },
         { status: 404 }
       );
     }
-    submissions[idx] = { ...submissions[idx], read: body.read };
-    await writeSubmissions(submissions);
-    return NextResponse.json({ ok: true, message: submissions[idx] });
+    const updated = await prisma.contactSubmission.update({
+      where: { id },
+      data: { read: body.read },
+      include: { visitor: true },
+    });
+    return NextResponse.json({ ok: true, message: toWire(updated) });
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not update the message" },
@@ -105,20 +124,20 @@ export async function handleMailDelete(req: Request) {
   const id = new URL(req.url).searchParams.get("id");
 
   try {
-    const submissions = await readSubmissions();
     if (id === null) {
-      await writeSubmissions([]);
-      return NextResponse.json({ ok: true, cleared: submissions.length });
+      const cleared = await prisma.contactSubmission.deleteMany({});
+      return NextResponse.json({ ok: true, cleared: cleared.count });
     }
-    const idx = submissions.findIndex((s) => s.id === id);
-    if (idx === -1) {
+    const existing = await prisma.contactSubmission.findUnique({
+      where: { id },
+    });
+    if (!existing) {
       return NextResponse.json(
         { ok: false, error: `no message with id '${id}'` },
         { status: 404 }
       );
     }
-    submissions.splice(idx, 1);
-    await writeSubmissions(submissions);
+    await prisma.contactSubmission.delete({ where: { id } });
     return NextResponse.json({ ok: true });
   } catch {
     return NextResponse.json(

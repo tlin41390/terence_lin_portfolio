@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
-import { promises as fs } from "fs";
-import path from "path";
-import { randomUUID } from "crypto";
+import { prisma } from "@/lib/prisma";
 import { slugify, SLUG_RE } from "@/lib/slug";
+import { ensureAuthorId } from "@/lib/relations";
 
 export type BlogPost = {
   id: string;
@@ -29,32 +28,12 @@ function asTags(v: unknown): string[] {
   ].slice(0, 8);
 }
 
-export async function readBlogs(): Promise<BlogPost[]> {
+async function parseJsonBody(req: Request) {
   try {
-    const file = path.join(process.cwd(), "data", "blogs.json");
-    const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
-    return Array.isArray(parsed) ? parsed : [];
+    return (await req.json()) as Record<string, unknown>;
   } catch {
-    return [];
+    return null;
   }
-}
-
-async function writeBlogs(blogs: BlogPost[]): Promise<void> {
-  const dir = path.join(process.cwd(), "data");
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(
-    path.join(dir, "blogs.json"),
-    JSON.stringify(blogs, null, 2),
-    "utf8"
-  );
-}
-
-export async function handleBlogsGet() {
-  const blogs = await readBlogs();
-  const sorted = [...blogs].sort(
-    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
-  );
-  return NextResponse.json({ ok: true, blogs: sorted });
 }
 
 type ParsedInput = { title: string; summary: string; content: string; tags: string[] };
@@ -98,11 +77,50 @@ function parseBlogInput(body: Record<string, unknown>): ParsedInput | NextRespon
   return { title, summary, content, tags };
 }
 
-async function parseJsonBody(req: Request) {
+export async function listPosts(): Promise<BlogPost[]> {
   try {
-    return (await req.json()) as Record<string, unknown>;
+    const posts = await prisma.post.findMany({
+      orderBy: { createdAt: "desc" },
+    });
+    return posts.map((p) => ({
+      id: p.id,
+      slug: p.slug,
+      title: p.title,
+      summary: p.summary,
+      content: p.content,
+      tags: p.tags,
+      createdAt: p.createdAt.toISOString(),
+    }));
   } catch {
-    return null;
+    return [];
+  }
+}
+
+export async function handleBlogsGet() {
+  try {
+    const posts = await prisma.post.findMany({
+      orderBy: { createdAt: "desc" },
+      include: { author: true, _count: { select: { comments: true } } },
+    });
+    return NextResponse.json({
+      ok: true,
+      blogs: posts.map((p) => ({
+        id: p.id,
+        slug: p.slug,
+        title: p.title,
+        summary: p.summary,
+        content: p.content,
+        tags: p.tags,
+        createdAt: p.createdAt.toISOString(),
+        author: p.author.name,
+        commentCount: p._count.comments,
+      })),
+    });
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: "could not load the blog" },
+      { status: 500 }
+    );
   }
 }
 
@@ -131,37 +149,35 @@ export async function handleBlogsPost(req: Request) {
     );
   }
 
-  const blogs = await readBlogs();
-  if (blogs.some((b) => b.slug === slug)) {
-    return NextResponse.json(
-      { ok: false, error: `slug '${slug}' already exists` },
-      { status: 409 }
-    );
-  }
-
-  const post: BlogPost = {
-    id: randomUUID(),
-    slug,
-    title: parsed.title.slice(0, 200),
-    summary: parsed.summary.slice(0, 300),
-    content: parsed.content.slice(0, 50000),
-    tags: parsed.tags.map((t) => t.slice(0, 30)),
-    createdAt: new Date().toISOString(),
-  };
-
   try {
-    await writeBlogs([...blogs, post]);
+    const existing = await prisma.post.findUnique({ where: { slug } });
+    if (existing) {
+      return NextResponse.json(
+        { ok: false, error: `slug '${slug}' already exists` },
+        { status: 409 }
+      );
+    }
+    const authorId = await ensureAuthorId();
+    const post = await prisma.post.create({
+      data: {
+        slug,
+        title: parsed.title.slice(0, 200),
+        summary: parsed.summary.slice(0, 300),
+        content: parsed.content.slice(0, 50000),
+        tags: parsed.tags.map((t) => t.slice(0, 30)),
+        authorId,
+      },
+    });
+    return NextResponse.json(
+      { ok: true, id: post.id, slug: post.slug },
+      { status: 201 }
+    );
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not save the post, try again later" },
       { status: 500 }
     );
   }
-
-  return NextResponse.json(
-    { ok: true, id: post.id, slug: post.slug },
-    { status: 201 }
-  );
 }
 
 export async function handleBlogPut(slug: string, req: Request) {
@@ -177,23 +193,26 @@ export async function handleBlogPut(slug: string, req: Request) {
   if (parsed instanceof NextResponse) return parsed;
 
   try {
-    const blogs = await readBlogs();
-    const idx = blogs.findIndex((b) => b.slug === slug);
-    if (idx === -1) {
+    const existing = await prisma.post.findUnique({ where: { slug } });
+    if (!existing) {
       return NextResponse.json(
         { ok: false, error: `no post with slug '${slug}'` },
         { status: 404 }
       );
     }
-    blogs[idx] = {
-      ...blogs[idx],
-      title: parsed.title.slice(0, 200),
-      summary: parsed.summary.slice(0, 300),
-      content: parsed.content.slice(0, 50000),
-      tags: parsed.tags.map((t) => t.slice(0, 30)),
-    };
-    await writeBlogs(blogs);
-    return NextResponse.json({ ok: true, post: blogs[idx] });
+    const post = await prisma.post.update({
+      where: { slug },
+      data: {
+        title: parsed.title.slice(0, 200),
+        summary: parsed.summary.slice(0, 300),
+        content: parsed.content.slice(0, 50000),
+        tags: parsed.tags.map((t) => t.slice(0, 30)),
+      },
+    });
+    return NextResponse.json({
+      ok: true,
+      post: { ...post, createdAt: post.createdAt.toISOString() },
+    });
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not save the post, try again later" },
@@ -204,17 +223,16 @@ export async function handleBlogPut(slug: string, req: Request) {
 
 export async function handleBlogDelete(slug: string) {
   try {
-    const blogs = await readBlogs();
-    const idx = blogs.findIndex((b) => b.slug === slug);
-    if (idx === -1) {
+    const existing = await prisma.post.findUnique({ where: { slug } });
+    if (!existing) {
       return NextResponse.json(
         { ok: false, error: `no post with slug '${slug}'` },
         { status: 404 }
       );
     }
-    blogs.splice(idx, 1);
-    await writeBlogs(blogs);
-    return NextResponse.json({ ok: true, remaining: blogs.length });
+    await prisma.post.delete({ where: { slug } });
+    const remaining = await prisma.post.count();
+    return NextResponse.json({ ok: true, remaining });
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not delete the post" },

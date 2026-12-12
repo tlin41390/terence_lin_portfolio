@@ -4,10 +4,12 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import type { BlogPost } from "@/lib/blogs";
 
+type IndexPost = BlogPost & { author?: string; commentCount?: number };
+
 type State =
   | { kind: "loading" }
   | { kind: "error"; message: string }
-  | { kind: "loaded"; posts: BlogPost[] };
+  | { kind: "loaded"; posts: IndexPost[] };
 
 export default function BlogIndex() {
   const [state, setState] = useState<State>({ kind: "loading" });
@@ -94,6 +96,8 @@ export default function BlogIndex() {
               ))}
             </p>
             <p className="faint">
+              {p.author ? <>by {p.author} · </> : null}
+              {p.commentCount ?? 0} comment(s) ·{" "}
               posted {new Date(p.createdAt).toLocaleString()}
             </p>
           </div>

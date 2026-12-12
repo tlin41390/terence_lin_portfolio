@@ -1,10 +1,6 @@
 import { NextResponse } from "next/server";
-import { randomUUID } from "crypto";
-import {
-  readSubmissions,
-  writeSubmissions,
-  type Submission,
-} from "@/lib/submissions";
+import { prisma } from "@/lib/prisma";
+import { ensureVisitor } from "@/lib/relations";
 
 const SUBJECTS = ["question", "feedback", "opportunity"];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -57,26 +53,20 @@ export async function handleContactPost(req: Request) {
     );
   }
 
-  const submission: Submission = {
-    id: randomUUID(),
-    name: name.slice(0, 120),
-    email: email.slice(0, 200),
-    subject: subject.slice(0, 40),
-    message: message.slice(0, 5000),
-    read: false,
-    submittedAt: new Date().toISOString(),
-  };
-
   try {
-    const submissions = await readSubmissions();
-    submissions.push(submission);
-    await writeSubmissions(submissions);
+    const visitor = await ensureVisitor(name.slice(0, 120), email.slice(0, 200));
+    const submission = await prisma.contactSubmission.create({
+      data: {
+        subject: subject.slice(0, 40),
+        message: message.slice(0, 5000),
+        visitorId: visitor.id,
+      },
+    });
+    return NextResponse.json({ ok: true, id: submission.id }, { status: 201 });
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not save your message, try again later" },
       { status: 500 }
     );
   }
-
-  return NextResponse.json({ ok: true, id: submission.id }, { status: 201 });
 }

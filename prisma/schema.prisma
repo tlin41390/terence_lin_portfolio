@@ -1,0 +1,94 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Author {
+  id       String    @id @default(uuid())
+  name     String
+  email    String    @unique
+  posts    Post[]
+  projects Project[]
+}
+
+model Post {
+  id        String   @id @default(uuid())
+  slug      String   @unique
+  title     String
+  summary   String
+  content   String
+  tags      String[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  authorId  String
+  author    Author   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  comments  Comment[]
+
+  @@index([authorId])
+}
+
+model Visitor {
+  id               String              @id @default(uuid())
+  name             String              @unique
+  email            String?
+  comments         Comment[]
+  guestbookEntries GuestbookEntry[]
+  submissions      ContactSubmission[]
+}
+
+model Comment {
+  id        String   @id @default(uuid())
+  message   String
+  createdAt DateTime @default(now())
+  postId    String
+  post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  visitorId String
+  visitor   Visitor  @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+
+  @@index([postId])
+  @@index([visitorId])
+}
+
+model GuestbookEntry {
+  id        String   @id @default(uuid())
+  message   String
+  createdAt DateTime @default(now())
+  visitorId String
+  visitor   Visitor  @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+
+  @@index([createdAt])
+  @@index([visitorId])
+}
+
+model ContactSubmission {
+  id          String   @id @default(uuid())
+  subject     String
+  message     String
+  read        Boolean  @default(false)
+  submittedAt DateTime @default(now())
+  visitorId   String
+  visitor     Visitor  @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+
+  @@index([submittedAt])
+  @@index([visitorId])
+}
+
+model Project {
+  id        String   @id @default(uuid())
+  slug      String   @unique
+  name      String
+  summary   String
+  repo      String?
+  demo      String?
+  tech      String[]
+  bullets   String[]
+  createdAt DateTime @default(now())
+  authorId  String
+  author    Author   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([authorId])
+}

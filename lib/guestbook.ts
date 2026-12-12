@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
-import { promises as fs } from "fs";
-import path from "path";
-import { randomUUID } from "crypto";
+import { prisma } from "@/lib/prisma";
+import { ensureVisitor } from "@/lib/relations";
 
 export type GuestbookEntry = {
   id: string;
@@ -14,59 +13,31 @@ const MAX_ENTRIES = 200;
 const MAX_NAME = 40;
 const MAX_MESSAGE = 500;
 
-function normalizeEntry(entry: unknown): GuestbookEntry | null {
-  if (typeof entry !== "object" || entry === null) return null;
-  const e = entry as Record<string, unknown>;
-  if (
-    typeof e.id !== "string" ||
-    typeof e.name !== "string" ||
-    typeof e.message !== "string" ||
-    typeof e.createdAt !== "string"
-  ) {
-    return null;
-  }
-  return {
-    id: e.id,
-    name: e.name,
-    message: e.message,
-    createdAt: e.createdAt,
-  };
+function asString(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
 }
 
 export async function readGuestbook(): Promise<GuestbookEntry[]> {
   try {
-    const file = path.join(process.cwd(), "data", "guestbook.json");
-    const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map(normalizeEntry)
-      .filter((e): e is GuestbookEntry => e !== null);
+    const entries = await prisma.guestbookEntry.findMany({
+      orderBy: { createdAt: "desc" },
+      include: { visitor: true },
+    });
+    return entries.map((e) => ({
+      id: e.id,
+      name: e.visitor.name,
+      message: e.message,
+      createdAt: e.createdAt.toISOString(),
+    }));
   } catch {
     return [];
   }
 }
 
-async function writeGuestbook(entries: GuestbookEntry[]): Promise<void> {
-  const dir = path.join(process.cwd(), "data");
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(
-    path.join(dir, "guestbook.json"),
-    JSON.stringify(entries, null, 2),
-    "utf8"
-  );
-}
-
-function asString(v: unknown): string {
-  return typeof v === "string" ? v.trim() : "";
-}
-
 export async function handleGuestbookGet() {
   try {
     const entries = await readGuestbook();
-    const sorted = [...entries].sort(
-      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
-    );
-    return NextResponse.json({ ok: true, entries: sorted });
+    return NextResponse.json({ ok: true, entries });
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not load the guestbook" },
@@ -117,45 +88,52 @@ export async function handleGuestbookPost(req: Request) {
     );
   }
 
-  const entry: GuestbookEntry = {
-    id: randomUUID(),
-    name: name.slice(0, MAX_NAME),
-    message: message.slice(0, MAX_MESSAGE),
-    createdAt: new Date().toISOString(),
-  };
-
   try {
-    const entries = await readGuestbook();
-    entries.push(entry);
-    await writeGuestbook(entries.slice(-MAX_ENTRIES));
+    const visitor = await ensureVisitor(name.slice(0, MAX_NAME));
+    const entry = await prisma.guestbookEntry.create({
+      data: {
+        message: message.slice(0, MAX_MESSAGE),
+        visitorId: visitor.id,
+      },
+    });
+    const total = await prisma.guestbookEntry.count();
+    if (total > MAX_ENTRIES) {
+      const overflow = await prisma.guestbookEntry.findMany({
+        orderBy: { createdAt: "asc" },
+        select: { id: true },
+        take: total - MAX_ENTRIES,
+      });
+      await prisma.guestbookEntry.deleteMany({
+        where: { id: { in: overflow.map((e) => e.id) } },
+      });
+    }
+    return NextResponse.json({ ok: true, id: entry.id }, { status: 201 });
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not save your signature, try again later" },
       { status: 500 }
     );
   }
-
-  return NextResponse.json({ ok: true, id: entry.id }, { status: 201 });
 }
 
 export async function handleGuestbookDelete(req: Request) {
   const id = new URL(req.url).searchParams.get("id");
 
   try {
-    const entries = await readGuestbook();
     if (id === null) {
-      await writeGuestbook([]);
-      return NextResponse.json({ ok: true, cleared: entries.length });
+      const cleared = await prisma.guestbookEntry.deleteMany({});
+      return NextResponse.json({ ok: true, cleared: cleared.count });
     }
-    const idx = entries.findIndex((e) => e.id === id);
-    if (idx === -1) {
+    const existing = await prisma.guestbookEntry.findUnique({
+      where: { id },
+    });
+    if (!existing) {
       return NextResponse.json(
         { ok: false, error: `no entry with id '${id}'` },
         { status: 404 }
       );
     }
-    entries.splice(idx, 1);
-    await writeGuestbook(entries);
+    await prisma.guestbookEntry.delete({ where: { id } });
     return NextResponse.json({ ok: true });
   } catch {
     return NextResponse.json(

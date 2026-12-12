@@ -1,67 +1,33 @@
 import { NextResponse } from "next/server";
-import { promises as fs } from "fs";
-import path from "path";
 import { slugify, SLUG_RE } from "@/lib/slug";
+import { prisma } from "@/lib/prisma";
+import { ensureAuthorId } from "@/lib/relations";
 import { defaultProjects, type Project } from "@/lib/projectTypes";
 
-function normalizeProject(entry: unknown): Project | null {
-  if (typeof entry !== "object" || entry === null) return null;
-  const e = entry as Record<string, unknown>;
-  if (
-    typeof e.slug !== "string" ||
-    typeof e.name !== "string" ||
-    typeof e.summary !== "string"
-  ) {
-    return null;
-  }
-  const bullets = Array.isArray(e.bullets)
-    ? e.bullets.filter((b): b is string => typeof b === "string")
-    : [];
-  const tech = Array.isArray(e.tech)
-    ? e.tech.filter((t): t is string => typeof t === "string")
-    : [];
-  const project: Project = {
-    slug: e.slug,
-    name: e.name,
-    summary: e.summary,
-    tech,
-    bullets,
-  };
-  if (typeof e.repo === "string") project.repo = e.repo;
-  if (typeof e.demo === "string") project.demo = e.demo;
-  return project;
-}
-
-async function readProjectsFile(): Promise<Project[] | null> {
-  try {
-    const file = path.join(process.cwd(), "data", "projects.json");
-    const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
-    if (!Array.isArray(parsed)) return null;
-    return parsed
-      .map(normalizeProject)
-      .filter((p): p is Project => p !== null);
-  } catch {
-    return null;
-  }
-}
-
 export async function readProjects(): Promise<Project[]> {
-  const projects = await readProjectsFile();
-  return projects ?? defaultProjects;
+  try {
+    const rows = await prisma.project.findMany({
+      orderBy: { createdAt: "asc" },
+    });
+    return rows.map((p) => {
+      const project: Project = {
+        slug: p.slug,
+        name: p.name,
+        summary: p.summary,
+        tech: p.tech,
+        bullets: p.bullets,
+      };
+      if (p.repo) project.repo = p.repo;
+      if (p.demo) project.demo = p.demo;
+      return project;
+    });
+  } catch {
+    return defaultProjects;
+  }
 }
 
 export function getProject(projects: Project[], slug: string) {
   return projects.find((p) => p.slug === slug);
-}
-
-async function writeProjects(projects: Project[]): Promise<void> {
-  const dir = path.join(process.cwd(), "data");
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(
-    path.join(dir, "projects.json"),
-    JSON.stringify(projects, null, 2),
-    "utf8"
-  );
 }
 
 function asString(v: unknown): string {
@@ -122,20 +88,13 @@ function parseProjectInput(body: Record<string, unknown>): Project | NextRespons
       { status: 400 }
     );
   }
-  const bullets = asBullets(body.bullets);
-  if (bullets.length === 0) {
-    return NextResponse.json(
-      { ok: false, error: "at least one bullet is required (one per line)" },
-      { status: 400 }
-    );
-  }
 
   const project: Project = {
     slug: "",
     name: name.slice(0, 120),
     summary: summary.slice(0, 300),
     tech: asTech(body.tech).map((t) => t.slice(0, 30)),
-    bullets: bullets.map((b) => b.slice(0, 300)),
+    bullets: asBullets(body.bullets).map((b) => b.slice(0, 300)),
   };
   const repo = asString(body.repo);
   const demo = asString(body.demo);
@@ -174,17 +133,27 @@ export async function handleProjectsPost(req: Request) {
     );
   }
 
-  const projects = (await readProjectsFile()) ?? defaultProjects;
-  if (projects.some((p) => p.slug === slug)) {
-    return NextResponse.json(
-      { ok: false, error: `slug '${slug}' already exists` },
-      { status: 409 }
-    );
-  }
-
-  projects.push({ ...parsed, slug });
   try {
-    await writeProjects(projects);
+    const existing = await prisma.project.findUnique({ where: { slug } });
+    if (existing) {
+      return NextResponse.json(
+        { ok: false, error: `slug '${slug}' already exists` },
+        { status: 409 }
+      );
+    }
+    const authorId = await ensureAuthorId();
+    await prisma.project.create({
+      data: {
+        slug,
+        name: parsed.name,
+        summary: parsed.summary,
+        repo: parsed.repo ?? null,
+        demo: parsed.demo ?? null,
+        tech: parsed.tech,
+        bullets: parsed.bullets,
+        authorId,
+      },
+    });
   } catch {
     return NextResponse.json(
       { ok: false, error: "could not save the project, try again later" },
@@ -208,42 +177,44 @@ export async function handleProjectPut(slug: string, req: Request) {
   if (parsed instanceof NextResponse) return parsed;
 
   try {
-    const projects = (await readProjectsFile()) ?? defaultProjects;
-    const idx = projects.findIndex((p) => p.slug === slug);
-    if (idx === -1) {
-      return NextResponse.json(
-        { ok: false, error: `no project with slug '${slug}'` },
-        { status: 404 }
-      );
-    }
-    projects[idx] = { ...parsed, slug };
-    await writeProjects(projects);
-    return NextResponse.json({ ok: true, project: projects[idx] });
+    const updated = await prisma.project.update({
+      where: { slug },
+      data: {
+        name: parsed.name,
+        summary: parsed.summary,
+        repo: parsed.repo ?? null,
+        demo: parsed.demo ?? null,
+        tech: parsed.tech,
+        bullets: parsed.bullets,
+      },
+    });
+    const project: Project = {
+      slug: updated.slug,
+      name: updated.name,
+      summary: updated.summary,
+      tech: updated.tech,
+      bullets: updated.bullets,
+    };
+    if (updated.repo) project.repo = updated.repo;
+    if (updated.demo) project.demo = updated.demo;
+    return NextResponse.json({ ok: true, project });
   } catch {
     return NextResponse.json(
-      { ok: false, error: "could not save the project, try again later" },
-      { status: 500 }
+      { ok: false, error: `no project with slug '${slug}'` },
+      { status: 404 }
     );
   }
 }
 
 export async function handleProjectDelete(slug: string) {
   try {
-    const projects = (await readProjectsFile()) ?? defaultProjects;
-    const idx = projects.findIndex((p) => p.slug === slug);
-    if (idx === -1) {
-      return NextResponse.json(
-        { ok: false, error: `no project with slug '${slug}'` },
-        { status: 404 }
-      );
-    }
-    projects.splice(idx, 1);
-    await writeProjects(projects);
-    return NextResponse.json({ ok: true, remaining: projects.length });
+    await prisma.project.delete({ where: { slug } });
+    const remaining = await prisma.project.count();
+    return NextResponse.json({ ok: true, remaining });
   } catch {
     return NextResponse.json(
-      { ok: false, error: "could not delete the project" },
-      { status: 500 }
+      { ok: false, error: `no project with slug '${slug}'` },
+      { status: 404 }
     );
   }
 }
